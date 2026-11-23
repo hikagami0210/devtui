@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from devtui.config import Config, UserError
 from devtui.mouse import KEY_ALT_C
+from devtui.process import Job
 from devtui.logview import HISTORY_LIMIT, LogView
 from devtui.text import slice_cells, text_width
 from devtui.tui import UI
@@ -100,6 +101,52 @@ class FullScreenTests(unittest.TestCase):
         ui.logs = {"api": ["recent"]}
         ui.next_poll = float("inf")
         return ui
+
+    def test_start_failure_opens_captured_output_for_the_selected_server(self):
+        ui = self.ui()
+        job = Job("server:start:api", ["mise", "daemons", "start", "api"], Path.cwd(), {})
+        ui.backend.daemon_command.return_value = job.argv
+        with patch.object(ui.jobs, "start", return_value=job):
+            ui.action(ord("s"))
+        ui.backend.daemon_command.assert_called_once_with("start", "api")
+        ui.action(ord("F"))
+        self.assertIsNone(ui.log_view)
+        job.append("API failed to bind port")
+        job.code = 7
+        job.done.set()
+        ui.poll()
+        ui.action(ord("j"))
+        ui.action(ord("F"))
+        self.assertIsNone(ui.log_view)
+        self.assertIn("web", ui.message)
+        ui.action(ord("k"))
+        ui.action(ord("F"))
+        self.assertEqual(ui.log_view.lines, ["API failed to bind port"])
+        self.assertIn("Startup failure / exit 7", ui.log_view.title)
+        ui.backend.logs.assert_not_called()
+        ui.action(27)
+        self.assertIsNone(ui.log_view)
+        self.assertEqual(ui.selected()[0], "api")
+
+    def test_latest_failure_survives_successful_start_and_excludes_stop_and_cancel(self):
+        ui = self.ui()
+
+        def finish(key, action, code, output, cancelled=False):
+            job = Job(f"server:{action}:api", [], Path.cwd(), {}, code=code, cancelled=cancelled)
+            job.append(output)
+            job.done.set()
+            with patch.object(ui.jobs, "start", return_value=job):
+                ui.action(ord(key))
+            ui.poll()
+
+        finish("s", "start", 4, "first failure")
+        finish("r", "restart", 9, "latest failure")
+        finish("s", "start", 0, "successful start")
+        finish("x", "stop", 5, "stop failure")
+        finish("r", "restart", -15, "cancelled restart", cancelled=True)
+        ui.action(ord("F"))
+        self.assertEqual(ui.log_view.lines, ["latest failure"])
+        self.assertEqual(ui.log_view.title, "Startup failure / exit 9 / server:restart:api")
 
     def test_copy_visible_rows_includes_full_width_without_screen_chrome(self):
         ui = self.ui()

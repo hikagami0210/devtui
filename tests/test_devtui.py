@@ -297,6 +297,8 @@ class LogClearTests(unittest.TestCase):
         ui.offset = 8
         with patch.object(ui.pool, "submit", side_effect=[cleared, refreshed]) as submit:
             ui.action(ord("C"))
+            submit.assert_not_called()
+            ui.action(ord("y"))
             submit.assert_called_once_with(ui.backend.clear_logs, "api")
             cleared.set_result("")
             ui.poll()
@@ -310,10 +312,60 @@ class LogClearTests(unittest.TestCase):
         cleared, refreshed = Future(), Future()
         with patch.object(ui.pool, "submit", side_effect=[cleared, refreshed]):
             ui.action(ord("C"))
+            ui.action(ord("y"))
             cleared.set_exception(UserError("unavailable"))
             ui.poll()
         self.assertEqual(ui.logs["api"], ["old api log"])
         self.assertIn("Log clear failed", ui.message)
+
+    def test_clear_requires_y_and_other_keys_do_not_move_selection(self):
+        ui = self.ui()
+        ui.servers.append({"name": "web", "status": "running"})
+        with patch.object(ui.pool, "submit") as submit:
+            ui.action(ord("C"))
+            for key in (10, ord("j"), ord("2"), ord("r"), ord("C")):
+                ui.action(key)
+            submit.assert_not_called()
+            self.assertEqual(ui.clear_confirmation, "api")
+            self.assertEqual(ui.tab, 0)
+            self.assertEqual(ui.selected()[0], "api")
+            ui.backend.daemon_command.assert_not_called()
+            # Snapshot updates can reorder rows while confirmation stays open.
+            ui.servers.reverse()
+            self.assertEqual(ui.selected()[0], "web")
+            ui.action(ord("Y"))
+            submit.assert_called_once_with(ui.backend.clear_logs, "api")
+        self.assertIsNone(ui.clear_confirmation)
+
+    def test_cancelled_clear_preserves_logs(self):
+        ui = self.ui()
+        with patch.object(ui.pool, "submit") as submit:
+            for key in (ord("n"), ord("N"), 27, ord("q")):
+                with self.subTest(key=key):
+                    ui.action(ord("C"))
+                    ui.action(key)
+                    self.assertIsNone(ui.clear_confirmation)
+                    ui.action(ord("y"))
+            submit.assert_not_called()
+        self.assertEqual(ui.logs["api"], ["old api log"])
+
+    def test_clear_confirmation_requires_a_visible_prompt(self):
+        ui = self.ui()
+        name = "a" * 66 + "b" * 30
+        ui.servers[0]["name"] = name
+        screen = Mock()
+        screen.getmaxyx.return_value = (16, 68)
+        ui.action(ord("C"))
+        ui.draw(screen)
+        self.assertIn((13, 1, "a" * 66), [call.args[:3] for call in screen.addstr.call_args_list])
+        self.assertIn((14, 1, "b" * 30), [call.args[:3] for call in screen.addstr.call_args_list])
+        self.assertIn((15, 1, "<y> Clear logs   <n/Esc/q> Cancel"), [call.args[:3] for call in screen.addstr.call_args_list])
+
+        screen.getmaxyx.return_value = (12, 60)
+        ui.draw(screen)
+        ui.action(ord("y"))
+        ui.backend.clear_logs.assert_not_called()
+        self.assertIsNone(ui.clear_confirmation)
 
     def test_escape_cancels_filter_and_returns_to_server_shortcuts(self):
         ui = self.ui()

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import curses
+from textwrap import wrap
 import time
 
 from .config import HISTORY_LIMIT, UserError, scripts
@@ -19,6 +20,8 @@ class UI:
         self.language = language or backend.config.language
         self.policy = policy or backend.config.exit_policy
         self.jobs = Jobs()
+        self.start_attempt = None
+        self.start_failures = {}
         self.tab = 0
         self.index = [0] * 4
         self.servers, self.tasks, self.scripts = [], [], []
@@ -32,6 +35,7 @@ class UI:
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.future = None
         self.clear_future = None
+        self.clear_confirmation = None
         self.notice_until = 0
         self.next_poll = 0
         self.refresh = True
@@ -76,6 +80,7 @@ class UI:
         return result
 
     def poll(self):
+        self.collect_start_failure()
         self.follow_selected_server()
         if self.future and self.future.done():
             result = self.future.result()
@@ -140,11 +145,39 @@ class UI:
         return rows[self.index[self.tab]] if rows else None
 
     def start(self, label, argv, timeout=None):
-        self.jobs.start(label, argv, self.backend.config.root, self.backend.env, timeout)
+        job = self.jobs.start(label, argv, self.backend.config.root, self.backend.env, timeout)
         self.message = self.t("Started: {label} (output in Runs)", label=self.job_label(label))
         self.offset = 0
+        return job
+
+    def collect_start_failure(self):
+        if self.start_attempt is None:
+            return
+        name, job = self.start_attempt
+        if not job.done.is_set():
+            return
+        self.start_attempt = None
+        if not job.cancelled and job.code not in (None, 0):
+            self.start_failures[name] = job
+
+    def startup_failure_title(self, job):
+        return f"{self.t('Startup failure')} / {status_text(self.language, job.status)} / {self.job_label(job.label)}"
 
     def action(self, key, text=None):
+        if self.clear_confirmation is not None:
+            if key in (ord("y"), ord("Y")):
+                name = self.clear_confirmation
+                self.clear_confirmation = None
+                # Serialize the clear with log reads so an older snapshot cannot restore deleted logs.
+                self.clear_future = (name, self.pool.submit(self.backend.clear_logs, name))
+                self.log_target = name
+                self.message = self.t("Clearing stored logs: {name}...", name=name)
+                self.notice_until = time.monotonic() + 12
+            elif key in (ord("n"), ord("N"), 27, ord("q")):
+                self.clear_confirmation = None
+                self.message = self.t("Log clear cancelled.")
+                self.notice_until = time.monotonic() + 4
+            return
         if key == ord("L") and not self.editing and not (self.log_view and self.log_view.editing):
             self.language = "ja" if self.language == "en" else "en"
             self.message = self.t("Language: {language}", language="日本語" if self.language == "ja" else "English")
@@ -216,9 +249,13 @@ class UI:
         elif row and self.tab == 0 and key in (ord("s"), ord("x"), ord("r")):
             if any(not j.done.is_set() and j.label.startswith("server:") for j in self.jobs.items):
                 raise UserError(self.t("A server operation is running. Wait for it to finish."))
+            self.collect_start_failure()
             action = {ord("s"): "start", ord("x"): "stop", ord("r"): "restart"}[key]
-            self.start(f"server:{action}:{row[0]}", self.backend.daemon_command(action, row[0]), 120)
-            self.log_target = row[0]
+            name = row[0]
+            job = self.start(f"server:{action}:{name}", self.backend.daemon_command(action, name), 120)
+            if action in ("start", "restart"):
+                self.start_attempt = (name, job)
+            self.log_target = name
         elif row and self.tab in (0, 3) and key in (ord("f"), 10, 13):
             if self.tab == 0:
                 self.log_view = LogView(f"{self.t('Logs')} / {row[0]}", ("server", row[0]), self.logs.get(row[0], ()), loaded=False, language=self.language)
@@ -227,18 +264,24 @@ class UI:
                 job = row[2]
                 self.log_view = LogView(f"{self.t('Output')} / {self.job_label(job.label)}", ("job", job), job.output(), language=self.language)
             self.next_poll = 0
+        elif row and self.tab == 0 and key == ord("F"):
+            self.collect_start_failure()
+            name = row[0]
+            job = self.start_failures.get(name)
+            if job is None:
+                self.message = self.t("No startup failure recorded: {name}", name=name)
+                self.notice_until = time.monotonic() + 4
+            else:
+                self.log_view = LogView(self.startup_failure_title(job), ("startup_failure", job),
+                                        job.output(), language=self.language)
+                self.next_poll = 0
         elif row and self.tab == 0 and key == ord("l"):
             self.log_target = row[0]
             self.next_poll = 0
         elif row and self.tab == 0 and key == ord("C"):
             if self.clear_future:
                 raise UserError(self.t("Log clear is already running."))
-            name = row[0]
-            # Use the same worker as log reads so a clear cannot race a new read.
-            self.clear_future = (name, self.pool.submit(self.backend.clear_logs, name))
-            self.log_target = name
-            self.message = self.t("Clearing stored logs: {name}...", name=name)
-            self.notice_until = time.monotonic() + 12
+            self.clear_confirmation = row[0]
         elif row and key in (10, 13) and self.tab in (1, 2):
             if self.tab == 1 and (row[2].get("raw") or row[2].get("interactive")):
                 raise UserError(self.t("Run interactive tasks in a terminal: mise run <task>"))
@@ -252,7 +295,9 @@ class UI:
 
     def draw(self, win):
         if self.log_view:
-            if self.log_view.source[0] == "job":
+            if self.log_view.source[0] == "startup_failure":
+                self.log_view.title = self.startup_failure_title(self.log_view.source[1])
+            elif self.log_view.source[0] == "job":
                 job = self.log_view.source[1]
                 self.log_view.title = f"{self.t('Output')} / {self.job_label(job.label)} / {status_text(self.language, job.status)}"
                 self.log_view.update(job.output())
@@ -291,6 +336,8 @@ class UI:
             return self.color(4)
 
         if height < 16 or width < 68:
+            # Do not accept a deletion confirmation while its prompt is hidden.
+            self.clear_confirmation = None
             put(0, 0, self.t("Resize terminal to at least 68 x 16. q: quit"))
             win.refresh()
             return
@@ -356,6 +403,8 @@ class UI:
             if selected:
                 put(y, 1, " " * (width - 2), style)
                 put(y, 1, "▸", style)
+            if self.tab == 0 and item[0] in self.start_failures:
+                put(y, 2, "!", style if selected else self.color(4) | curses.A_BOLD)
             value = item[2]
             if self.tab == 0:
                 state = value.get("status", "unknown")
@@ -417,13 +466,33 @@ class UI:
         if self.offset:
             position = self.t(" {count} lines above tail ", count=self.offset)
             put(height - 3, width - text_width(position) - 3, position, self.color(2))
+        if self.clear_confirmation is not None:
+            question = self.t("Clear stored logs for {name}?", name=self.clear_confirmation)
+            # Server names are ASCII. Wrap long names above the footer so the
+            # full target stays visible with the confirmation keys.
+            line_width = width - 2
+            lines = [question] if text_width(question) <= line_width else wrap(
+                self.clear_confirmation, line_width, break_on_hyphens=False)
+            if len(lines) > height - 1:
+                self.clear_confirmation = None
+                self.message = self.t("Widen the terminal to confirm log deletion.")
+                self.notice_until = time.monotonic() + 4
+            else:
+                for y, line in enumerate(lines, height - 1 - len(lines)):
+                    put(y, 1, " " * line_width)
+                    put(y, 1, line, self.color(2) | curses.A_BOLD, line_width)
+                put(height - 1, 1, self.t("<y> Clear logs   <n/Esc/q> Cancel"), self.color(2), width - 2)
+                win.refresh()
+                return
         put(height - 2, 1, ("! " if self.errors else "● ") + self.message, self.color(2) if self.errors else self.color(3), width - 2)
         key_x = 1
         view_shortcut = ("f", "logs") if self.tab in (0, 3) else ("g", "refresh")
         action_shortcut = ("C", "clear") if self.tab == 0 else ("c", "cancel") if self.tab == 3 else ("e", "exit")
-        shortcuts = (("1-4", "views"), ("/", "filter"), view_shortcut, action_shortcut, ("L", "lang"), ("?", "help"), ("q", "quit"))
-        if width < 90:
-            shortcuts = (("1-4", "views"), ("/", "filter"), ("L", "lang"), ("q", "quit"))
+        failure_shortcut = (("F", "startup failure"),) if self.tab == 0 else ()
+        shortcuts = (("1-4", "views"), ("/", "filter"), view_shortcut, action_shortcut,
+                     *failure_shortcut, ("L", "lang"), ("?", "help"), ("q", "quit"))
+        if width < (108 if self.tab == 0 else 90):
+            shortcuts = (("1-4", "views"), ("/", "filter"), *failure_shortcut, ("L", "lang"), ("q", "quit"))
         for key, label in shortcuts:
             label = self.t(label)
             put(height - 1, key_x, f"<{key}>", self.color(2) | curses.A_BOLD)
@@ -467,7 +536,8 @@ class UI:
                         self.log_view.wheel(*event)
                     continue
                 key = (ord(char) if ord(char) < 256 else -2) if isinstance(char, str) else char
-                if key in (ord("q"), 3) and not self.editing and not self.log_view:
+                if not self.editing and not self.log_view and (
+                        key == 3 or (key == ord("q") and self.clear_confirmation is None)):
                     return
                 try:
                     self.action(key, char if isinstance(char, str) else None)
