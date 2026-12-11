@@ -65,7 +65,11 @@ def load(path: Path) -> Config:
             names = entry.get("daemons", [])
             if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
                 raise ValueError(f"repo {name}: daemons must be an array of names")
-            repos.append(Repo(name, (path.parent / Path(entry["path"]).expanduser()).resolve(), manager, tuple(names)))
+            try:
+                repo_path = (path.parent / Path(entry["path"]).expanduser()).resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"repo {name}: {exc}") from exc
+            repos.append(Repo(name, repo_path, manager, tuple(names)))
         daemons = data.get("daemons", {})
         if not isinstance(daemons, dict):
             raise ValueError("daemons must be a table")

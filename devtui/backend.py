@@ -8,6 +8,16 @@ from .process import capture
 from .git import current_branch
 
 
+def _named_entries(output, source):
+    data = json.loads(output)
+    if not isinstance(data, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+        or not entry["name"] for entry in data
+    ):
+        raise UserError(f"{source} のJSON形式に対応していません")
+    return data
+
+
 class Mise:
     def __init__(self, config, binary="mise"):
         self.config = config
@@ -36,12 +46,12 @@ class Mise:
         return version.strip()
 
     def servers(self):
-        data = json.loads(self.read("daemons", "ls", "--json"))
-        if not isinstance(data, list) or any(not isinstance(x, dict) or "name" not in x for x in data):
-            raise UserError("mise daemons ls のJSON形式に対応していません")
+        data = _named_entries(self.read("daemons", "ls", "--json"), "mise daemons ls")
         # Only operate on declarations in this file, never foreign project dependencies.
         servers = [dict(x) for x in data if x["name"] in self.config.daemons
                    and x.get("root") == str(self.config.root)]
+        if any(not isinstance(server.get("status", "unknown"), str) for server in servers):
+            raise UserError("mise daemons ls のJSON形式に対応していません（status）")
         repo_by_daemon = {name: repo for repo in self.config.repos
                           for name in (repo.daemons or (repo.name,))}
         branches = {}
@@ -53,9 +63,7 @@ class Mise:
         return servers
 
     def tasks(self):
-        data = json.loads(self.read("tasks", "ls", "--local", "--json"))
-        if not isinstance(data, list) or any(not isinstance(x, dict) or "name" not in x for x in data):
-            raise UserError("mise tasks ls のJSON形式に対応していません")
+        data = _named_entries(self.read("tasks", "ls", "--local", "--json"), "mise tasks ls")
         return [x for x in data if not x.get("hide") and not x["name"].startswith("-")]
 
     def logs(self, name, limit=150):

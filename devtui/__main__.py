@@ -9,10 +9,13 @@ from .config import UserError, load, scripts
 
 
 def config_path(workspace=None, explicit=None):
-    if explicit is not None:
-        return explicit.expanduser().resolve()
-    location = (workspace if workspace is not None else Path.cwd()).expanduser().resolve()
-    return location if location.name == "mise.toml" and not location.is_dir() else location / "mise.toml"
+    try:
+        if explicit is not None:
+            return explicit.expanduser().resolve()
+        location = (workspace if workspace is not None else Path.cwd()).expanduser().resolve()
+        return location if location.name == "mise.toml" and not location.is_dir() else location / "mise.toml"
+    except (OSError, RuntimeError) as exc:
+        raise UserError(f"設定の場所を解決できません: {exc}") from exc
 
 
 def main(argv=None):
