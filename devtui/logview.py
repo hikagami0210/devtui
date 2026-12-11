@@ -2,10 +2,30 @@ from bisect import bisect_left, bisect_right
 import curses
 import re
 
-from .text import clean, fit, slice_cells, text_width
+from .text import clean, fit, slice_cells, slice_clean_cells, text_width
 from .config import HISTORY_LIMIT
 from .mouse import KEY_ALT_C
 from .i18n import translate
+
+
+def _visible_matches(line, pattern, column, width):
+    right_edge = column + width
+    ascii_line = line.isascii()
+    previous_end = end_cell = 0
+    for match in pattern.finditer(line):
+        start, end = match.span()
+        if ascii_line:
+            start_cell, end_cell = start, end
+        else:
+            start_cell = end_cell + text_width(line[previous_end:start])
+            end_cell = start_cell + text_width(match[0])
+            previous_end = end
+        if start_cell >= right_edge:
+            break
+        left = max(start_cell, column)
+        right = min(end_cell, right_edge)
+        if left < right:
+            yield left - column, right - left
 
 
 class LogView:
@@ -15,8 +35,10 @@ class LogView:
         self.title = title
         self.language = language
         self.source = source
-        self.lines = [clean(line) for line in lines]
+        self._snapshot = tuple(lines)
+        self.lines = [clean(line) for line in self._snapshot]
         self.loaded = loaded
+        self.load_error = ""
         self.follow = True
         self.top = 0
         self.column = 0
@@ -41,11 +63,20 @@ class LogView:
         self.top = self.max_top if self.follow else min(self.top, self.max_top)
 
     def update(self, lines):
-        if self.follow or not self.loaded:
-            self.lines = [clean(line) for line in lines]
-            self.loaded = True
-            self.top = self.max_top if self.follow else min(self.top, self.max_top)
-            self.find_matches()
+        """Apply a snapshot when following, and report whether the view changed."""
+        if self.loaded and not self.follow:
+            return False
+        snapshot = tuple(lines)
+        if self.loaded and self._snapshot == snapshot:
+            return False
+        self._snapshot = snapshot
+        self.lines = [clean(line) for line in snapshot]
+        if not self.loaded:
+            self.message = ""
+        self.loaded = True
+        self.set_viewport(self.height, self.width)
+        self.find_matches()
+        return True
 
     def pattern(self):
         return re.compile(re.escape(self.query), re.IGNORECASE) if self.query else None
@@ -114,7 +145,8 @@ class LogView:
         # Option+C sends either ESC c (Meta) or ç on common macOS layouts.
         if key in (ord("c"), ord("C"), ord("ç"), KEY_ALT_C):
             if not self.loaded:
-                self.message = self.t("Logs are still loading")
+                if not self.load_error:
+                    self.message = self.t("Logs are still loading")
                 return None
             return "copy" if key == ord("c") else "copy_all"
         if not self.loaded:
@@ -170,12 +202,18 @@ class LogView:
             put(y, 0, "│", border)
             put(y, width - 1, "│", border)
         put(height - 3, 0, "└" + "─" * (width - 2) + "┘", border)
-        badge = self.t("LOADING" if not self.loaded else "FOLLOW" if self.follow else "PAUSED")
+        if not self.loaded:
+            badge = self.t("FAILED" if self.load_error else "LOADING")
+        else:
+            badge = self.t("FOLLOW" if self.follow else "PAUSED")
         put(0, 2, f" {self.title} ", color(1) | curses.A_BOLD, width - text_width(badge) - 8)
-        put(0, width - text_width(badge) - 4, f" {badge} ", color(3 if self.follow else 2) | curses.A_BOLD)
+        badge_color = 3 if self.follow else 2
+        if not self.loaded and self.load_error:
+            badge_color = 4
+        put(0, width - text_width(badge) - 4, f" {badge} ", color(badge_color) | curses.A_BOLD)
         end = min(len(self.lines), self.top + self.height)
         status = self.t("Lines {start}-{end}/{total}  |  Column {column}", start=self.top + 1 if self.lines else 0, end=end, total=len(self.lines), column=self.column + 1)
-        if not self.loaded:
+        if not self.loaded and not self.load_error:
             status += self.t("  |  Loading up to {limit} history lines...", limit=HISTORY_LIMIT)
         put(1, 2, status, curses.A_DIM, width - 4)
         pattern = self.pattern()
@@ -183,17 +221,18 @@ class LogView:
         for y, line_number in enumerate(range(self.top, end), 2):
             line = self.lines[line_number]
             put(y, 2, f"{line_number + 1:>{digits}} │ ", color(5) | curses.A_BOLD if line_number == active else curses.A_DIM)
-            put(y, data_x, slice_cells(line, self.column, self.width), limit=self.width)
+            visible = slice_clean_cells(line, self.column, self.width)
+            put(y, data_x, visible, limit=self.width)
             if pattern:
-                for match in pattern.finditer(line):
-                    start = text_width(line[:match.start()])
-                    stop = text_width(line[:match.end()])
-                    left, right = max(start, self.column), min(stop, self.column + self.width)
-                    if left < right:
-                        put(y, data_x + left - self.column, slice_cells(line, left, right - left),
-                            color(8 if line_number == active else 7) | curses.A_BOLD, right - left)
-        if not self.lines:
+                match_style = color(8 if line_number == active else 7) | curses.A_BOLD
+                for offset, length in _visible_matches(line, pattern, self.column, self.width):
+                    put(y, data_x + offset, slice_clean_cells(visible, offset, length), match_style, length)
+        if not self.lines and self.loaded:
             put(2, data_x, self.t("No stored logs. New output will appear here."), curses.A_DIM, self.width)
+        feedback = self.message
+        if self.load_error:
+            load_failure = self.t("Log read failed: {error}", error=self.load_error)
+            feedback = f"{feedback}  |  {load_failure}" if self.loaded and feedback else load_failure
         if self.editing or self.query:
             counter = self.t("{current}/{total} matching lines", current=self.match_index + 1, total=len(self.matches))
             prompt = "/ " + self.query + ("█" if self.editing else "")
@@ -203,9 +242,9 @@ class LogView:
             put(height - 2, 1, prompt, color(2), prompt_width)
             put(height - 2, width - text_width(counter) - 2, counter, color(5))
         else:
-            put(height - 2, 1, self.message or self.t("Trackpad/wheel scrolls. G or Space resumes live output."), color(2), width - 2)
-        if self.message and self.query and not self.editing:
-            put(1, max(2, width - text_width(self.message) - 3), self.message, color(2), width - 5)
+            put(height - 2, 1, feedback or self.t("Trackpad/wheel scrolls. G or Space resumes live output."), color(2), width - 2)
+        if feedback and self.query and not self.editing:
+            put(1, max(2, width - text_width(feedback) - 3), feedback, color(2), width - 5)
         keys = "↑↓/jk scroll  PgUp/Dn page  ←→ pan  / search  n/N next/prev  c copy  Option+c/C all  G tail  Esc back"
         if width < 90:
             keys = "jk scroll  / search  n/N next/prev  c copy  C all  G tail  Esc back"

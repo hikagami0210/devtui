@@ -27,6 +27,7 @@ class UI:
         self.servers, self.tasks, self.scripts = [], [], []
         self.errors = []
         self.logs = {}
+        self.log_errors = {}
         self.message = self.t("Loading...")
         self.query = ""
         self.editing = False
@@ -58,11 +59,10 @@ class UI:
     def snapshot(self, refresh, target, log_limit=150):
         result = {}
         errors = []
-        for name, call in (("servers", self.backend.servers),):
-            try:
-                result[name] = call()
-            except (UserError, ValueError) as exc:
-                errors.append(str(exc))
+        try:
+            result["servers"] = self.backend.servers()
+        except (UserError, ValueError) as exc:
+            errors.append(str(exc))
         if refresh:
             try:
                 result["tasks"] = self.backend.tasks()
@@ -74,30 +74,72 @@ class UI:
             try:
                 result["log"] = (target, self.backend.logs(target, limit=log_limit))
             except (UserError, ValueError) as exc:
-                result["log"] = (target, str(exc))
+                result["log_error"] = (target, str(exc) or type(exc).__name__)
             result["log_limit"] = log_limit
         result["errors"] = errors
         return result
 
+    def apply_snapshot(self, result):
+        changes = {key: result[key] for key in ("servers", "tasks", "scripts", "errors")
+                   if key in result and result[key] != getattr(self, key)}
+        catalog = ("servers", "tasks", "scripts", None)[self.tab]
+        previous = self.selected() if catalog in changes else None
+        for key, value in changes.items():
+            setattr(self, key, value)
+        if previous is not None:
+            # Keep targeting the same entry when backend results reorder.
+            for index, row in enumerate(self.rows()):
+                if row[0] == previous[0]:
+                    self.index[self.tab] = index
+                    break
+
+        logs_changed = self.apply_log_snapshot(result)
+        notice_changed = False
+        if time.monotonic() >= self.notice_until:
+            notice = self.errors[0] if self.errors else self.t("Ready")
+            notice_changed = self.message != notice
+            self.message = notice
+        return bool(changes) or logs_changed or notice_changed
+
+    def apply_log_snapshot(self, result):
+        entry = result.get("log_error") or result.get("log")
+        if entry is None:
+            return False
+        name, value = entry
+        # The executor serializes reads and clears. Discard a snapshot queued
+        # before the clear so it cannot restore deleted lines.
+        if self.clear_future and self.clear_future[0] == name:
+            return False
+        view = self.log_view
+        if (not view or view.source != ("server", name)
+                or result.get("log_limit") != HISTORY_LIMIT
+                or not (view.follow or not view.loaded)):
+            view = None
+        if "log_error" in result:
+            changed = self.log_errors.get(name) != value
+            self.log_errors[name] = value
+            if view is not None:
+                changed = changed or view.load_error != value
+                view.load_error = value
+            return changed
+
+        lines = value.splitlines()[-HISTORY_LIMIT:]
+        changed = self.logs.get(name) != lines
+        self.logs[name] = lines
+        changed = self.log_errors.pop(name, None) is not None or changed
+        if view is not None:
+            changed = changed or bool(view.load_error)
+            view.load_error = ""
+            changed = view.update(lines) or changed
+        return changed
+
     def poll(self):
-        self.collect_start_failure()
+        changed = self.collect_start_failure()
         self.follow_selected_server()
         if self.future and self.future.done():
             result = self.future.result()
             self.future = None
-            for key in ("servers", "tasks", "scripts", "errors"):
-                if key in result:
-                    setattr(self, key, result[key])
-            if "log" in result:
-                name, value = result["log"]
-                # An older snapshot may complete after the user requests a clear.
-                if not self.clear_future or self.clear_future[0] != name:
-                    self.logs[name] = value.splitlines()[-HISTORY_LIMIT:]
-                    if (self.log_view and self.log_view.source == ("server", name)
-                            and result.get("log_limit") == HISTORY_LIMIT):
-                        self.log_view.update(self.logs[name])
-            if time.monotonic() >= self.notice_until:
-                self.message = self.errors[0] if self.errors else self.t("Ready")
+            changed = self.apply_snapshot(result) or changed
             self.follow_selected_server()
         if self.clear_future and self.clear_future[1].done():
             name, future = self.clear_future
@@ -105,23 +147,31 @@ class UI:
             try:
                 future.result()
                 self.logs[name] = []
+                self.log_errors.pop(name, None)
                 self.offset = 0
                 self.message = self.t("Cleared stored logs: {name}", name=name)
             except (UserError, ValueError) as exc:
                 self.message = self.t("Log clear failed: {error}", error=exc)
             self.notice_until = time.monotonic() + 4
             self.next_poll = 0
+            changed = True
         if not self.future and not self.clear_future and time.monotonic() >= self.next_poll:
             limit = HISTORY_LIMIT if self.log_view else 150
             self.future = self.pool.submit(self.snapshot, self.refresh, self.log_target, limit)
             self.refresh = False
             self.next_poll = time.monotonic() + 2
+        return changed
 
     def follow_selected_server(self):
         if self.log_view:
             target = self.log_view.source[1] if self.log_view.source[0] == "server" and self.log_view.follow else None
+        elif self.tab != 0:
+            target = None
+        elif not self.query:
+            index = self.clamp_selection(len(self.servers))
+            target = self.servers[index]["name"] if self.servers else None
         else:
-            row = self.selected() if self.tab == 0 else None
+            row = self.selected()
             target = row[0] if row else None
         if target != self.log_target:
             self.log_target = target
@@ -137,12 +187,18 @@ class UI:
             rows = [(f"{x.repo.name}/{x.name}", f'{x.repo.name:<18} {x.name:<25} {x.manager:<5} {x.command}', x) for x in self.scripts]
         else:
             rows = [(str(id(x)), f'{status_text(self.language, x.status):<13} {self.job_label(x.label)}', x) for x in reversed(self.jobs.items)]
-        return [x for x in rows if self.query.casefold() in x[1].casefold()]
+        query = self.query.casefold()
+        return [x for x in rows if query in x[1].casefold()] if query else rows
 
-    def selected(self):
-        rows = self.rows()
-        self.index[self.tab] = min(max(self.index[self.tab], 0), max(len(rows) - 1, 0))
-        return rows[self.index[self.tab]] if rows else None
+    def clamp_selection(self, count):
+        index = min(max(self.index[self.tab], 0), max(count - 1, 0))
+        self.index[self.tab] = index
+        return index
+
+    def selected(self, rows=None):
+        rows = self.rows() if rows is None else rows
+        index = self.clamp_selection(len(rows))
+        return rows[index] if rows else None
 
     def start(self, label, argv, timeout=None):
         job = self.jobs.start(label, argv, self.backend.config.root, self.backend.env, timeout)
@@ -152,13 +208,15 @@ class UI:
 
     def collect_start_failure(self):
         if self.start_attempt is None:
-            return
+            return False
         name, job = self.start_attempt
         if not job.done.is_set():
-            return
+            return False
         self.start_attempt = None
         if not job.cancelled and job.code not in (None, 0):
             self.start_failures[name] = job
+            return True
+        return False
 
     def startup_failure_title(self, job):
         return f"{self.t('Startup failure')} / {status_text(self.language, job.status)} / {self.job_label(job.label)}"
@@ -293,6 +351,16 @@ class UI:
         elif row and self.tab == 3 and key == ord("c"):
             row[2].cancel()
 
+    def job_display_state(self):
+        if self.log_view:
+            kind, job = self.log_view.source
+            if kind == "job":
+                return job.status, job.revision if self.log_view.follow else None
+            return None
+        if self.tab == 3:
+            return tuple((id(job), job.status, job.revision) for job in self.jobs.items)
+        return sum(not job.done.is_set() for job in self.jobs.items)
+
     def draw(self, win):
         if self.log_view:
             if self.log_view.source[0] == "startup_failure":
@@ -300,7 +368,8 @@ class UI:
             elif self.log_view.source[0] == "job":
                 job = self.log_view.source[1]
                 self.log_view.title = f"{self.t('Output')} / {self.job_label(job.label)} / {status_text(self.language, job.status)}"
-                self.log_view.update(job.output())
+                if self.log_view.follow:
+                    self.log_view.update(job.output())
             else:
                 self.log_view.title = f"{self.t('Logs')} / {self.log_view.source[1]}"
             self.log_view.language = self.language
@@ -370,8 +439,8 @@ class UI:
         filter_x = 2
         put(6, filter_x, "/ " + (self.query or ("" if self.editing else self.t("filter..."))) + ("█" if self.editing else ""), self.color(2) if self.editing else curses.A_DIM, width - filter_x - 2)
 
-        row = self.selected()
         rows = self.rows()
+        row = self.selected(rows)
         available = height - 9
         list_height = max(4, int(available * 0.45))
         count = f"{self.index[self.tab] + 1 if rows else 0}/{len(rows)}"
@@ -484,7 +553,13 @@ class UI:
                 put(height - 1, 1, self.t("<y> Clear logs   <n/Esc/q> Cancel"), self.color(2), width - 2)
                 win.refresh()
                 return
-        put(height - 2, 1, ("! " if self.errors else "● ") + self.message, self.color(2) if self.errors else self.color(3), width - 2)
+        alert = bool(self.errors)
+        message = self.message
+        if self.tab == 0 and row and time.monotonic() >= self.notice_until:
+            if error := self.log_errors.get(row[0]):
+                alert = True
+                message = self.t("Log read failed: {error}", error=error)
+        put(height - 2, 1, ("! " if alert else "● ") + message, self.color(2 if alert else 3), width - 2)
         key_x = 1
         view_shortcut = ("f", "logs") if self.tab in (0, 3) else ("g", "refresh")
         action_shortcut = ("C", "clear") if self.tab == 0 else ("c", "cancel") if self.tab == 3 else ("e", "exit")
@@ -522,18 +597,28 @@ class UI:
         if hasattr(curses, "set_escdelay"):
             curses.set_escdelay(100)
         mouse = MouseInput()
+        redraw = True
+        last_size = last_jobs = None
         try:
             while True:
-                self.poll()
-                self.draw(win)
+                updated = self.poll()
+                size = win.getmaxyx()
+                jobs = self.job_display_state()
+                if redraw or updated or size != last_size or jobs != last_jobs:
+                    self.draw(win)
+                    last_size, last_jobs = size, jobs
+                    redraw = False
                 mouse.enable(self.log_view is not None)
                 try:
                     char, event = mouse.get_input(win)
                 except curses.error:
                     char, event = -1, None
                 if event is not None:
-                    if self.log_view:
+                    if self.log_view and any(event):
                         self.log_view.wheel(*event)
+                        redraw = True
+                    continue
+                if char == -1:
                     continue
                 key = (ord(char) if ord(char) < 256 else -2) if isinstance(char, str) else char
                 if not self.editing and not self.log_view and (
@@ -543,6 +628,7 @@ class UI:
                     self.action(key, char if isinstance(char, str) else None)
                 except UserError as exc:
                     self.message = str(exc)
+                redraw = True
         finally:
             mouse.enable(False)
 

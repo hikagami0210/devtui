@@ -8,7 +8,7 @@ from devtui.config import Config, UserError
 from devtui.mouse import KEY_ALT_C
 from devtui.process import Job
 from devtui.logview import HISTORY_LIMIT, LogView
-from devtui.text import slice_cells, text_width
+from devtui.text import clean, slice_cells, text_width
 from devtui.tui import UI
 
 
@@ -91,6 +91,72 @@ class LogViewTests(unittest.TestCase):
         clipped = slice_cells("ab日本cd", 3, 3)
         self.assertEqual(text_width(clipped), 3)
         self.assertEqual(clipped, " 本")
+
+    def test_log_sanitization_preserves_printable_text_and_strips_controls(self):
+        original = "接続 e\u0301 ➜ api"
+        self.assertEqual(clean(original), original)
+        self.assertEqual(clean("\x1b[31m" + original + "\x1b[0m\t\x07\u200b"), original)
+        self.assertEqual(slice_cells("\x1b[31m日本\x1b[0m", 1, 3), " 本")
+
+    def test_identical_snapshot_preserves_search_position_but_loads_initial_data(self):
+        line = "\x1b[31merror\x1b[0m"
+        view = LogView("Logs", ("server", "api"), [line], loaded=False)
+        self.assertIsNone(view.key(ord("C")))
+        self.assertEqual(view.message, "Logs are still loading")
+        self.assertTrue(view.update(iter([line])))
+        self.assertTrue(view.loaded)
+        self.assertEqual(view.message, "")
+        self.assertEqual(view.lines, ["error"])
+        view.query = "error"
+        view.find_matches()
+        view.match_index = 0
+        self.assertFalse(view.update([line]))
+        self.assertEqual(view.match_index, 0)
+        self.assertTrue(view.update([line, "error again"]))
+        self.assertEqual(view.matches, [0, 1])
+        self.assertEqual(view.match_index, -1)
+
+    def test_highlights_are_clipped_to_visible_cells_and_keep_combining_marks(self):
+        view = LogView("Logs", ("server", "api"), ["abcd日本 e\u0301 " + "x" * 100 + " e\u0301"])
+        view.column = 5  # The first visible column clips the wide 日 character.
+        win = Mock()
+        win.getmaxyx.return_value = (12, 40)
+        color = lambda value: value
+        match_style = color(7) | curses.A_BOLD
+        view.query = "日本"
+        view.draw(win, color)
+        self.assertEqual([call.args for call in win.addstr.call_args_list if call.args[3] == match_style],
+                         [(2, 8, " 本", match_style)])
+        win.reset_mock()
+        view.query = "e"
+        view.draw(win, color)
+        self.assertEqual([call.args for call in win.addstr.call_args_list if call.args[3] == match_style],
+                         [(2, 12, "e\u0301", match_style)])
+
+    def test_failed_initial_load_reports_error_and_cannot_be_copied(self):
+        view = LogView("Logs", ("server", "api"), loaded=False)
+        view.load_error = "permission denied"
+        self.assertIsNone(view.key(ord("C")))
+        win = Mock()
+        win.getmaxyx.return_value = (12, 80)
+        view.draw(win, lambda value: value)
+        text = "\n".join(call.args[2] for call in win.addstr.call_args_list)
+        self.assertIn("FAILED", text)
+        self.assertIn("Log read failed: permission denied", text)
+        self.assertNotIn("Loading up to", text)
+
+    def test_read_error_keeps_snapshot_and_copy_feedback_visible(self):
+        view = LogView("Logs", ("server", "api"), ["previous log"])
+        view.load_error = "permission denied"
+        self.assertEqual(view.key(ord("C")), "copy_all")
+        view.message = "Copied 1 line"
+        win = Mock()
+        win.getmaxyx.return_value = (12, 80)
+        view.draw(win, lambda value: value)
+        text = "\n".join(call.args[2] for call in win.addstr.call_args_list)
+        self.assertIn("FOLLOW", text)
+        self.assertIn("previous log", text)
+        self.assertIn("Copied 1 line  |  Log read failed: permission denied", text)
 
 
 class FullScreenTests(unittest.TestCase):
