@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import Future
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from devtui.backend import Mise
 from devtui.config import Config, Repo, Script, UserError, load, scripts
-from devtui.process import Jobs, capture
+from devtui.process import LOG_LINE_LIMIT, Jobs, capture, terminate
 from devtui.git import current_branch
 from devtui.__main__ import config_path, main
 
@@ -171,39 +172,144 @@ class ProcessTests(unittest.TestCase):
         self.assertIn("failure", job.output())
 
     def test_log_memory_is_bounded(self):
-        job = self.start("print('x'*200000); print('line\\n'*4000)")
+        job = self.start("print('line\\n'*4000, end=''); print('x'*200000)")
         self.assertTrue(job.done.wait(5))
-        self.assertLessEqual(len(job.output()), 1500)
-        self.assertLessEqual(max(map(len, job.output())), 12288)
+        lines = job.output()
+        self.assertEqual(len(lines), 1500)
+        self.assertLessEqual(max(map(len, lines)), LOG_LINE_LIMIT)
+        self.assertEqual(sum(len(line) for line in lines if line.startswith("x")), 200000)
+
+    def test_output_decodes_split_utf8_and_crlf_without_extra_lines(self):
+        job = self.start(
+            "import os, time\n"
+            "chunks = [b'first\\r', b'\\n\\xe4', b'\\xba\\x8c\\r', b'\\n\\n\\xffend']\n"
+            "for chunk in chunks:\n"
+            "    os.write(1, chunk)\n"
+            "    time.sleep(0.02)"
+        )
+        self.assertTrue(job.done.wait(5))
+        self.assertEqual(job.output(), ["first", "二", "", "�end"])
+        self.assertGreater(job.revision, 0)
 
     def test_cancel_process_group(self):
         with tempfile.TemporaryDirectory() as directory:
-            pidfile = Path(directory) / "pid"
-            code = f"import subprocess,time; p=subprocess.Popen([{sys.executable!r},'-c','import time; time.sleep(60)']); open({str(pidfile)!r},'w').write(str(p.pid)); time.sleep(60)"
-            job = self.start(code)
-            deadline = time.monotonic() + 5
-            while not pidfile.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(pidfile.exists())
-            child = int(pidfile.read_text())
-            job.cancel()
-            self.assertTrue(job.done.wait(5))
-            self.assertEqual(job.status, "cancelled")
-            # A zombie is no longer executing; ps distinguishes it from a live child.
-            import subprocess
-            state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()
-            self.assertTrue(not state or state.startswith("Z"), state)
+            pipe = Path(directory) / "child-lifetime"
+            os.mkfifo(pipe)
+            # The child keeps the sole writer open and ignores TERM. EOF checks
+            # that the child died even on systems that disallow inspecting PIDs.
+            child = (
+                "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"fd = os.open({str(pipe)!r}, os.O_WRONLY); os.write(fd, b'R'); time.sleep(8)"
+            )
+            leader = (
+                "import subprocess, sys, time; "
+                f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(60)"
+            )
+            reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                job = self.start(leader)
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        if os.read(reader, 1) == b"R":
+                            break
+                    except BlockingIOError:
+                        pass
+                    self.assertLess(time.monotonic(), deadline, "child never opened the pipe")
+                    time.sleep(0.02)
+                job.cancel()
+                self.assertTrue(job.done.wait(3))
+                self.assertEqual(job.status, "cancelled")
+                deadline = time.monotonic() + 2
+                while True:
+                    try:
+                        self.assertEqual(os.read(reader, 1), b"")
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic(), deadline, "live child still holds the pipe")
+                        time.sleep(0.02)
+            finally:
+                os.close(reader)
 
     def test_timeout_and_duplicate_run(self):
         job = self.start("import time; time.sleep(60)", timeout=0.2)
         with self.assertRaises(UserError):
             self.start("pass")
         self.assertTrue(job.done.wait(5))
-        self.assertNotEqual(job.code, 0)
+        self.assertLess(job.code, 0)
+        self.assertIn("[timeout]", job.output())
 
     def test_capture_timeout(self):
         with self.assertRaises(UserError):
             capture([sys.executable, "-c", "import time; time.sleep(60)"], Path.cwd(), timeout=0.1)
+
+    def test_cancel_does_not_wait_for_process_group_termination(self):
+        job = self.start("import time; print('ready'); time.sleep(60)")
+        deadline = time.monotonic() + 5
+        while not job.output() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(job.output(), ["ready"])
+        killing, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_terminate(process):
+            killing.set()
+            release.wait(5)
+            terminate(process)
+
+        def request_cancel():
+            job.cancel()
+            returned.set()
+
+        with patch("devtui.process.terminate", side_effect=slow_terminate):
+            caller = threading.Thread(target=request_cancel)
+            caller.start()
+            try:
+                self.assertTrue(killing.wait(5))
+                self.assertTrue(returned.wait(0.5))
+                self.assertFalse(job.done.is_set())
+            finally:
+                release.set()
+                caller.join(5)
+                self.assertTrue(job.done.wait(5))
+        self.assertEqual(job.status, "cancelled")
+
+    def test_detached_child_holding_pipe_does_not_block_completion_or_capture_timeout(self):
+        for mode in ("job", "capture"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                ready = Path(directory) / "ready"
+                release = Path(directory) / "release"
+                stopped = Path(directory) / "stopped"
+                child = (
+                    "import time; from pathlib import Path; "
+                    f"Path({str(ready)!r}).touch(); "
+                    "deadline = time.monotonic() + 5\n"
+                    f"while not Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.02)\n"
+                    f"Path({str(stopped)!r}).touch()"
+                )
+                leader = (
+                    f"import subprocess, sys, time; "
+                    f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True); "
+                    "print('started', flush=True); "
+                    + ("time.sleep(60)" if mode == "capture" else "")
+                )
+                try:
+                    if mode == "job":
+                        job = self.start(leader)
+                        self.assertTrue(job.done.wait(3))
+                        self.assertEqual(job.code, 0)
+                        self.assertEqual(job.output(), ["started"])
+                    else:
+                        before = time.monotonic()
+                        with self.assertRaisesRegex(UserError, "タイムアウト"):
+                            capture([sys.executable, "-c", leader], Path.cwd(), timeout=0.5)
+                        self.assertLess(time.monotonic() - before, 3)
+                    self.assertTrue(ready.exists())
+                finally:
+                    release.touch()
+                    deadline = time.monotonic() + 0.5
+                    while ready.exists() and not stopped.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
 
 
 class BackendTests(unittest.TestCase):
